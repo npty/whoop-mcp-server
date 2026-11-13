@@ -19,18 +19,22 @@ try {
 }
 
 const db = new WhoopDatabase(config.dbPath);
+// In stdio mode stdout carries the MCP connection, so the log goes to stderr there.
+const log = (line: string): void => {
+	(config.mode === 'stdio' ? process.stderr : process.stdout).write(`${line}\n`);
+};
 const client = new WhoopClient({
 	clientId: config.clientId,
 	clientSecret: config.clientSecret,
 	redirectUri: config.redirectUri,
 	store: db.whoopTokens,
+	log,
 });
 const authStates = new PendingAuthStates();
-// In stdio mode stdout carries the MCP connection, so the log goes to stderr there.
 const updates = config.updateCheck
 	? new UpdateChecker({
 		currentVersion: SERVER_VERSION,
-		log: line => (config.mode === 'stdio' ? process.stderr : process.stdout).write(`${line}\n`),
+		log,
 	})
 	: undefined;
 updates?.start();
@@ -45,6 +49,7 @@ async function main(): Promise<void> {
 			whoopConfigured: config.whoopConfigured,
 			publicUrl: config.publicUrl,
 			mode: 'stdio',
+			log,
 		});
 		const transport = new StdioServerTransport();
 		await server.connect(transport);

@@ -38,6 +38,8 @@ export interface ToolDeps {
 	mode: 'http' | 'stdio';
 	/** Adds a line to get_today when a newer release is out. Absent when UPDATE_CHECK=false. */
 	updates?: UpdateChecker;
+	/** Where each tool call's outcome goes (`get_today ok 412ms`); silent unless passed. */
+	log?: (line: string) => void;
 }
 
 interface ToolArguments {
@@ -108,7 +110,7 @@ function newestFirst(a: { start: string }, b: { start: string }): number {
 	return Date.parse(b.start) - Date.parse(a.start);
 }
 
-export function createMcpServer({ client, authStates, redirectUri, whoopConfigured, publicUrl, mode, updates }: ToolDeps): Server {
+export function createMcpServer({ client, authStates, redirectUri, whoopConfigured, publicUrl, mode, updates, log = () => {} }: ToolDeps): Server {
 	const server = new Server(
 		{ name: 'whoop-mcp-server', version: SERVER_VERSION },
 		{ capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS }
@@ -208,298 +210,311 @@ export function createMcpServer({ client, authStates, redirectUri, whoopConfigur
 	server.setRequestHandler(CallToolRequestSchema, async request => {
 		const { name, arguments: args } = request.params;
 		const typedArgs = (args ?? {}) as ToolArguments;
+		const started = Date.now();
 
-		try {
-			switch (name) {
-				case 'get_today': {
-					// The latest of each, whatever its date.
-					const [recoveries, sleeps, cycles] = await Promise.all([
-						client.recoveries({ limit: 1 }),
-						client.sleeps({ limit: LATEST_SLEEPS }),
-						client.cycles({ limit: 1 }),
-					]);
-					const [recovery] = recoveries;
-					const sleep = sleeps.find(candidate => !candidate.nap);
-					const [cycle] = cycles;
+		// The switch below returns each tool's answer; the wrapper after it logs the outcome.
+		const run = async (): Promise<CallToolResult> => {
+				switch (name) {
+					case 'get_today': {
+						// The latest of each, whatever its date.
+						const [recoveries, sleeps, cycles] = await Promise.all([
+							client.recoveries({ limit: 1 }),
+							client.sleeps({ limit: LATEST_SLEEPS }),
+							client.cycles({ limit: 1 }),
+						]);
+						const [recovery] = recoveries;
+						const sleep = sleeps.find(candidate => !candidate.nap);
+						const [cycle] = cycles;
 
-					if (!recovery && !sleep && !cycle) {
-						return text('WHOOP has no recovery, sleep or strain data for this account yet.');
-					}
-
-					let response = `# Today's Whoop Summary\n\n`;
-
-					if (recovery) {
-						const r = recoveryView(recovery);
-						// Dated by its cycle when that's the one fetched, else by the sleep it followed, else in UTC.
-						const day = cycle && cycle.id === recovery.cycle_id ? dayOf(cycle.start, cycle.timezone_offset)
-							: sleep && sleep.id === recovery.sleep_id ? dayOf(sleep.start, sleep.timezone_offset)
-							: `${dayOf(recovery.created_at, cycle?.timezone_offset ?? sleep?.timezone_offset ?? 'Z', false)} (dated by when WHOOP scored it)`;
-						response += `## Recovery, ${day}\n`;
-						if (r.score == null) {
-							response += `- **Recovery**: ${scoreStateLabel(recovery.score_state)}\n`;
-						} else {
-							response += `- **Recovery**: ${num(r.score, 0, '%')} ${recoveryZone(r.score)}\n`;
+						if (!recovery && !sleep && !cycle) {
+							return text('WHOOP has no recovery, sleep or strain data for this account yet.');
 						}
-						response += `- **HRV**: ${num(r.hrv, 1, ' ms')}\n`;
-						response += `- **Resting HR**: ${num(r.rhr, 0, ' bpm')}\n`;
-						response += `- **SpO2**: ${num(r.spo2, 1, '%')}\n`;
-						response += `- **Skin temperature**: ${num(r.skinTemp, 1, '°C')}\n`;
-						if (r.calibrating) response += `- **Calibrating**: WHOOP is still learning your baseline\n`;
-						response += '\n';
-					}
 
-					if (sleep) {
-						const v = sleepView(sleep);
-						response += `## Sleep, ${span(sleep.start, sleep.end, sleep.timezone_offset)}\n`;
-						if (sleep.score_state !== 'SCORED') response += `- **Score**: ${scoreStateLabel(sleep.score_state)}\n`;
-						response += `- **Asleep**: ${formatDuration(v.asleep)} (in bed ${formatDuration(v.inBed)}, awake ${formatDuration(v.awake)}, no data ${formatDuration(v.noData)})\n`;
-						response += `- **Stages**: Light ${formatDuration(v.light)}, Deep ${formatDuration(v.deep)}, REM ${formatDuration(v.rem)}\n`;
-						response += `- **Sleep cycles**: ${num(v.cycles)}, **disturbances**: ${num(v.disturbances)}\n`;
-						response += `- **Performance**: ${num(v.performance, 0, '%')}, **efficiency**: ${num(v.efficiency, 0, '%')}, **consistency**: ${num(v.consistency, 0, '%')}\n`;
-						response += `- **Respiratory rate**: ${num(v.respiratory, 1, ' breaths/min')}\n`;
-						response += `- **Sleep needed before this sleep**: ${formatDuration(v.need)} (baseline ${formatDuration(v.baseline)} + debt ${formatDuration(v.debt)} + strain ${formatDuration(v.strainNeed)} − naps ${formatDuration(v.napCredit == null ? null : Math.abs(v.napCredit))})\n`;
-						// Naps in the shown cycle: the ones WHOOP filed under it.
-						const naps = cycle ? sleeps.filter(candidate => candidate.nap && candidate.cycle_id === cycle.id) : [];
-						for (const nap of naps) {
-							const n = sleepView(nap);
-							const state = nap.score_state === 'SCORED' ? '' : ` (${scoreStateLabel(nap.score_state)})`;
-							response += `- **Nap** ${dayOf(nap.start, nap.timezone_offset, false)} ${localTime(nap.start, nap.timezone_offset)}–${localTime(nap.end, nap.timezone_offset)}: ${formatDuration(n.asleep)} asleep, ${formatDuration(n.inBed)} in bed${state}\n`;
+						let response = `# Today's Whoop Summary\n\n`;
+
+						if (recovery) {
+							const r = recoveryView(recovery);
+							// Dated by its cycle when that's the one fetched, else by the sleep it followed, else in UTC.
+							const day = cycle && cycle.id === recovery.cycle_id ? dayOf(cycle.start, cycle.timezone_offset)
+								: sleep && sleep.id === recovery.sleep_id ? dayOf(sleep.start, sleep.timezone_offset)
+								: `${dayOf(recovery.created_at, cycle?.timezone_offset ?? sleep?.timezone_offset ?? 'Z', false)} (dated by when WHOOP scored it)`;
+							response += `## Recovery, ${day}\n`;
+							if (r.score == null) {
+								response += `- **Recovery**: ${scoreStateLabel(recovery.score_state)}\n`;
+							} else {
+								response += `- **Recovery**: ${num(r.score, 0, '%')} ${recoveryZone(r.score)}\n`;
+							}
+							response += `- **HRV**: ${num(r.hrv, 1, ' ms')}\n`;
+							response += `- **Resting HR**: ${num(r.rhr, 0, ' bpm')}\n`;
+							response += `- **SpO2**: ${num(r.spo2, 1, '%')}\n`;
+							response += `- **Skin temperature**: ${num(r.skinTemp, 1, '°C')}\n`;
+							if (r.calibrating) response += `- **Calibrating**: WHOOP is still learning your baseline\n`;
+							response += '\n';
 						}
-						response += '\n';
-					}
 
-					if (cycle) {
-						const c = cycleView(cycle);
-						response += `## Strain, ${dayOf(cycle.start, cycle.timezone_offset)}${c.inProgress ? ' (day in progress)' : ''}\n`;
-						if (c.strain == null) {
-							response += `- **Day strain**: ${scoreStateLabel(cycle.score_state)}\n`;
-						} else {
-							response += `- **Day strain**: ${num(c.strain, 1)} ${strainZone(c.strain)}\n`;
+						if (sleep) {
+							const v = sleepView(sleep);
+							response += `## Sleep, ${span(sleep.start, sleep.end, sleep.timezone_offset)}\n`;
+							if (sleep.score_state !== 'SCORED') response += `- **Score**: ${scoreStateLabel(sleep.score_state)}\n`;
+							response += `- **Asleep**: ${formatDuration(v.asleep)} (in bed ${formatDuration(v.inBed)}, awake ${formatDuration(v.awake)}, no data ${formatDuration(v.noData)})\n`;
+							response += `- **Stages**: Light ${formatDuration(v.light)}, Deep ${formatDuration(v.deep)}, REM ${formatDuration(v.rem)}\n`;
+							response += `- **Sleep cycles**: ${num(v.cycles)}, **disturbances**: ${num(v.disturbances)}\n`;
+							response += `- **Performance**: ${num(v.performance, 0, '%')}, **efficiency**: ${num(v.efficiency, 0, '%')}, **consistency**: ${num(v.consistency, 0, '%')}\n`;
+							response += `- **Respiratory rate**: ${num(v.respiratory, 1, ' breaths/min')}\n`;
+							response += `- **Sleep needed before this sleep**: ${formatDuration(v.need)} (baseline ${formatDuration(v.baseline)} + debt ${formatDuration(v.debt)} + strain ${formatDuration(v.strainNeed)} − naps ${formatDuration(v.napCredit == null ? null : Math.abs(v.napCredit))})\n`;
+							// Naps in the shown cycle: the ones WHOOP filed under it.
+							const naps = cycle ? sleeps.filter(candidate => candidate.nap && candidate.cycle_id === cycle.id) : [];
+							for (const nap of naps) {
+								const n = sleepView(nap);
+								const state = nap.score_state === 'SCORED' ? '' : ` (${scoreStateLabel(nap.score_state)})`;
+								response += `- **Nap** ${dayOf(nap.start, nap.timezone_offset, false)} ${localTime(nap.start, nap.timezone_offset)}–${localTime(nap.end, nap.timezone_offset)}: ${formatDuration(n.asleep)} asleep, ${formatDuration(n.inBed)} in bed${state}\n`;
+							}
+							response += '\n';
 						}
-						response += `- **Calories**: ${num(c.calories, 0, ' kcal')}\n`;
-						response += `- **Avg HR**: ${num(c.avgHr, 0, ' bpm')}, **max HR**: ${num(c.maxHr, 0, ' bpm')}\n`;
-						response += `- **Steps**: ${num(c.steps)}\n`;
+
+						if (cycle) {
+							const c = cycleView(cycle);
+							response += `## Strain, ${dayOf(cycle.start, cycle.timezone_offset)}${c.inProgress ? ' (day in progress)' : ''}\n`;
+							if (c.strain == null) {
+								response += `- **Day strain**: ${scoreStateLabel(cycle.score_state)}\n`;
+							} else {
+								response += `- **Day strain**: ${num(c.strain, 1)} ${strainZone(c.strain)}\n`;
+							}
+							response += `- **Calories**: ${num(c.calories, 0, ' kcal')}\n`;
+							response += `- **Avg HR**: ${num(c.avgHr, 0, ' bpm')}, **max HR**: ${num(c.maxHr, 0, ' bpm')}\n`;
+							response += `- **Steps**: ${num(c.steps)}\n`;
+						}
+
+						const notice = updates?.notice();
+						if (notice) response += `\n---\n${notice}\n`;
+
+						return text(response);
 					}
 
-					const notice = updates?.notice();
-					if (notice) response += `\n---\n${notice}\n`;
+					case 'get_recovery_trends': {
+						const days = validateDays(typedArgs.days);
+						const { since, query } = period(days);
+						const [recoveries, cycles] = await Promise.all([client.recoveries(query), client.cycles(query)]);
+						const cyclesById = new Map(cycles.map(cycle => [cycle.id, cycle]));
+						// Days are the user's local days (see days.ts): a recovery belongs to the same day as its cycle.
+						const unreadable = recoveries.filter(recovery => !readable(recovery.created_at)).length;
+						const rows = recoveries
+							.filter(recovery => readable(recovery.created_at) && recovery.created_at >= since)
+							.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+							.map(recovery => {
+								const cycle = cyclesById.get(recovery.cycle_id);
+								const date = cycle ? dayOf(cycle.start, cycle.timezone_offset) : `${formatDate(recovery.created_at.slice(0, 10))} (UTC)`;
+								return { date, state: recovery.score_state, ...recoveryView(recovery) };
+							});
 
-					return text(response);
-				}
+						if (rows.length === 0) {
+							return text('No recovery data available for the requested period.');
+						}
 
-				case 'get_recovery_trends': {
-					const days = validateDays(typedArgs.days);
-					const { since, query } = period(days);
-					const [recoveries, cycles] = await Promise.all([client.recoveries(query), client.cycles(query)]);
-					const cyclesById = new Map(cycles.map(cycle => [cycle.id, cycle]));
-					// Days are the user's local days (see days.ts): a recovery belongs to the same day as its cycle.
-					const unreadable = recoveries.filter(recovery => !readable(recovery.created_at)).length;
-					const rows = recoveries
-						.filter(recovery => readable(recovery.created_at) && recovery.created_at >= since)
-						.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-						.map(recovery => {
-							const cycle = cyclesById.get(recovery.cycle_id);
-							const date = cycle ? dayOf(cycle.start, cycle.timezone_offset) : `${formatDate(recovery.created_at.slice(0, 10))} (UTC)`;
-							return { date, state: recovery.score_state, ...recoveryView(recovery) };
-						});
-
-					if (rows.length === 0) {
-						return text('No recovery data available for the requested period.');
-					}
-
-					let response = `# Recovery Trends (Last ${days} Days)\n\n${skippedLine(unreadable)}`;
-					response += table(
-						['Date', 'Recovery', 'HRV (ms)', 'RHR (bpm)', 'SpO2 (%)', 'Skin temp (°C)', 'Calibrating'],
-						rows.map(r => [
-							r.date,
-							r.score == null ? scoreStateLabel(r.state) : num(r.score, 0, '%'),
-							num(r.hrv, 1), num(r.rhr, 0), num(r.spo2, 1), num(r.skinTemp, 1),
-							r.calibrating == null ? MISSING : r.calibrating ? 'yes' : 'no',
-						]),
-					);
-					const scored = rows.filter(r => r.score != null);
-					response += `\n## Averages (${scored.length} of ${rows.length} days scored)\n`;
-					response += averageLine('Recovery', scored.map(r => r.score), v => `${v.toFixed(0)}%`, scored.length);
-					response += averageLine('HRV', scored.map(r => r.hrv), v => `${v.toFixed(1)} ms`, scored.length);
-					response += averageLine('RHR', scored.map(r => r.rhr), v => `${v.toFixed(0)} bpm`, scored.length);
-					response += averageLine('SpO2', scored.map(r => r.spo2), v => `${v.toFixed(1)}%`, scored.length);
-					response += averageLine('Skin temperature', scored.map(r => r.skinTemp), v => `${v.toFixed(1)}°C`, scored.length);
-
-					return text(response);
-				}
-
-				case 'get_sleep_analysis': {
-					const days = validateDays(typedArgs.days);
-					const { since, query } = period(days);
-					// A night counts toward the day the user woke up; a nap toward the day it started.
-					const fetched = await client.sleeps(query);
-					const unreadable = fetched.filter(sleep => !readable(sleep.start, sleep.end)).length;
-					const all = fetched.filter(sleep => readable(sleep.start, sleep.end) && sleep.start >= since).sort(newestFirst);
-					const nights = all.filter(sleep => !sleep.nap).map(sleep => ({ sleep, date: dayOf(sleep.start, sleep.timezone_offset), ...sleepView(sleep) }));
-					const naps = all.filter(sleep => sleep.nap).map(sleep => ({ sleep, date: dayOf(sleep.start, sleep.timezone_offset, false), ...sleepView(sleep) }));
-
-					if (nights.length === 0 && naps.length === 0) {
-						return text('No sleep data available for the requested period.');
-					}
-
-					let response = `# Sleep Analysis (Last ${days} Days)\n\n${skippedLine(unreadable)}`;
-					if (nights.length > 0) {
+						let response = `# Recovery Trends (Last ${days} Days)\n\n${skippedLine(unreadable)}`;
 						response += table(
-							['Date', 'Bed', 'Wake', 'Asleep', 'In bed', 'Deep', 'REM', 'Light', 'Awake', 'Performance', 'Efficiency'],
-							nights.map(n => [
-								n.date, localTime(n.sleep.start, n.sleep.timezone_offset), localTime(n.sleep.end, n.sleep.timezone_offset),
-								n.sleep.score_state === 'SCORED' ? formatDuration(n.asleep) : scoreStateLabel(n.sleep.score_state),
-								formatDuration(n.inBed), formatDuration(n.deep), formatDuration(n.rem), formatDuration(n.light), formatDuration(n.awake),
-								num(n.performance, 0, '%'), num(n.efficiency, 0, '%'),
+							['Date', 'Recovery', 'HRV (ms)', 'RHR (bpm)', 'SpO2 (%)', 'Skin temp (°C)', 'Calibrating'],
+							rows.map(r => [
+								r.date,
+								r.score == null ? scoreStateLabel(r.state) : num(r.score, 0, '%'),
+								num(r.hrv, 1), num(r.rhr, 0), num(r.spo2, 1), num(r.skinTemp, 1),
+								r.calibrating == null ? MISSING : r.calibrating ? 'yes' : 'no',
+							]),
+						);
+						const scored = rows.filter(r => r.score != null);
+						response += `\n## Averages (${scored.length} of ${rows.length} days scored)\n`;
+						response += averageLine('Recovery', scored.map(r => r.score), v => `${v.toFixed(0)}%`, scored.length);
+						response += averageLine('HRV', scored.map(r => r.hrv), v => `${v.toFixed(1)} ms`, scored.length);
+						response += averageLine('RHR', scored.map(r => r.rhr), v => `${v.toFixed(0)} bpm`, scored.length);
+						response += averageLine('SpO2', scored.map(r => r.spo2), v => `${v.toFixed(1)}%`, scored.length);
+						response += averageLine('Skin temperature', scored.map(r => r.skinTemp), v => `${v.toFixed(1)}°C`, scored.length);
+
+						return text(response);
+					}
+
+					case 'get_sleep_analysis': {
+						const days = validateDays(typedArgs.days);
+						const { since, query } = period(days);
+						// A night counts toward the day the user woke up; a nap toward the day it started.
+						const fetched = await client.sleeps(query);
+						const unreadable = fetched.filter(sleep => !readable(sleep.start, sleep.end)).length;
+						const all = fetched.filter(sleep => readable(sleep.start, sleep.end) && sleep.start >= since).sort(newestFirst);
+						const nights = all.filter(sleep => !sleep.nap).map(sleep => ({ sleep, date: dayOf(sleep.start, sleep.timezone_offset), ...sleepView(sleep) }));
+						const naps = all.filter(sleep => sleep.nap).map(sleep => ({ sleep, date: dayOf(sleep.start, sleep.timezone_offset, false), ...sleepView(sleep) }));
+
+						if (nights.length === 0 && naps.length === 0) {
+							return text('No sleep data available for the requested period.');
+						}
+
+						let response = `# Sleep Analysis (Last ${days} Days)\n\n${skippedLine(unreadable)}`;
+						if (nights.length > 0) {
+							response += table(
+								['Date', 'Bed', 'Wake', 'Asleep', 'In bed', 'Deep', 'REM', 'Light', 'Awake', 'Performance', 'Efficiency'],
+								nights.map(n => [
+									n.date, localTime(n.sleep.start, n.sleep.timezone_offset), localTime(n.sleep.end, n.sleep.timezone_offset),
+									n.sleep.score_state === 'SCORED' ? formatDuration(n.asleep) : scoreStateLabel(n.sleep.score_state),
+									formatDuration(n.inBed), formatDuration(n.deep), formatDuration(n.rem), formatDuration(n.light), formatDuration(n.awake),
+									num(n.performance, 0, '%'), num(n.efficiency, 0, '%'),
+								]),
+							);
+							response += '\n### Details\n';
+							response += table(
+								['Date', 'Bed', 'No data', 'Cycles', 'Disturbances', 'Consistency', 'Resp. rate (/min)', 'Need', 'Baseline', 'Debt', 'From strain', 'Nap credit'],
+								nights.map(n => [
+									n.date, localTime(n.sleep.start, n.sleep.timezone_offset), formatDuration(n.noData), num(n.cycles), num(n.disturbances),
+									num(n.consistency, 0, '%'), num(n.respiratory, 1), formatDuration(n.need), formatDuration(n.baseline), formatDuration(n.debt),
+									formatDuration(n.strainNeed), formatDuration(n.napCredit == null ? null : Math.abs(n.napCredit)),
+								]),
+							);
+							response += '\nAsleep = light + deep + REM. Need = what the body needed going into that night: baseline + debt + from strain − nap credit.\n';
+						}
+						if (naps.length > 0) {
+							response += '\n### Naps\n';
+							response += table(
+								['Date', 'Start', 'End', 'Asleep', 'In bed'],
+								naps.map(n => [n.date, localTime(n.sleep.start, n.sleep.timezone_offset), localTime(n.sleep.end, n.sleep.timezone_offset),
+									n.sleep.score_state === 'SCORED' ? formatDuration(n.asleep) : scoreStateLabel(n.sleep.score_state), formatDuration(n.inBed)]),
+							);
+						}
+						if (nights.length > 0) {
+							const N = nights.length;
+							response += `\n## Averages over the ${N} night${N === 1 ? '' : 's'}${naps.length ? ` (naps not averaged: ${naps.length})` : ''}\n`;
+							response += averageLine('Asleep', nights.map(n => n.asleep), formatDuration, N, 'nights');
+							response += averageLine('In bed', nights.map(n => n.inBed), formatDuration, N, 'nights');
+							response += averageLine('Deep', nights.map(n => n.deep), formatDuration, N, 'nights');
+							response += averageLine('REM', nights.map(n => n.rem), formatDuration, N, 'nights');
+							response += averageLine('Light', nights.map(n => n.light), formatDuration, N, 'nights');
+							response += averageLine('Awake', nights.map(n => n.awake), formatDuration, N, 'nights');
+							response += averageLine('Performance', nights.map(n => n.performance), v => `${v.toFixed(0)}%`, N, 'nights');
+							response += averageLine('Efficiency', nights.map(n => n.efficiency), v => `${v.toFixed(0)}%`, N, 'nights');
+							response += averageLine('Consistency', nights.map(n => n.consistency), v => `${v.toFixed(0)}%`, N, 'nights');
+							response += averageLine('Respiratory rate', nights.map(n => n.respiratory), v => `${v.toFixed(1)} breaths/min`, N, 'nights');
+							response += averageLine('Disturbances', nights.map(n => n.disturbances), v => v.toFixed(1), N, 'nights');
+							response += averageLine('Sleep needed', nights.map(n => n.need), formatDuration, N, 'nights');
+						}
+
+						return text(response);
+					}
+
+					case 'get_strain_history': {
+						const days = validateDays(typedArgs.days);
+						const { since, query } = period(days);
+						const fetchedCycles = await client.cycles(query);
+						const unreadable = fetchedCycles.filter(cycle => !readable(cycle.start, cycle.end)).length;
+						const rows = fetchedCycles
+							.filter(cycle => readable(cycle.start, cycle.end) && cycle.start >= since)
+							.sort(newestFirst)
+							.map(cycle => ({ cycle, date: dayOf(cycle.start, cycle.timezone_offset), ...cycleView(cycle) }));
+
+						if (rows.length === 0) {
+							return text('No strain data available for the requested period.');
+						}
+
+						let response = `# Strain History (Last ${days} Days)\n\n${skippedLine(unreadable)}`;
+						response += table(
+							['Date', 'Strain', 'Calories (kcal)', 'Avg HR (bpm)', 'Max HR (bpm)', 'Steps'],
+							rows.map(r => [
+								`${r.date}${r.inProgress ? ' (day in progress)' : ''}`,
+								r.strain == null ? scoreStateLabel(r.cycle.score_state) : num(r.strain, 1),
+								num(r.calories), num(r.avgHr), num(r.maxHr), num(r.steps),
+							]),
+						);
+						// The day in progress is a partial day: it's shown but not averaged.
+						const complete = rows.filter(r => !r.inProgress && r.strain != null);
+						response += `\n## Averages (${complete.length} of ${rows.length} days: completed and scored)\n`;
+						response += averageLine('Daily strain', complete.map(r => r.strain), v => v.toFixed(1), complete.length);
+						response += averageLine('Daily calories', complete.map(r => r.calories), v => `${Math.round(v)} kcal`, complete.length);
+						response += averageLine('Avg HR', complete.map(r => r.avgHr), v => `${v.toFixed(0)} bpm`, complete.length);
+						response += averageLine('Max HR', complete.map(r => r.maxHr), v => `${v.toFixed(0)} bpm`, complete.length);
+						response += averageLine('Steps', complete.map(r => r.steps), v => `${Math.round(v)}`, complete.length);
+
+						return text(response);
+					}
+
+					case 'get_workouts': {
+						const days = validateDays(typedArgs.days);
+						const { since, query } = period(days);
+						const fetchedWorkouts = await client.workouts(query);
+						const unreadable = fetchedWorkouts.filter(workout => !readable(workout.start, workout.end)).length;
+						const workouts = fetchedWorkouts.filter(workout => readable(workout.start, workout.end) && workout.start >= since).sort(newestFirst);
+
+						if (workouts.length === 0) {
+							return text(`No workouts recorded in the last ${days} days.`);
+						}
+
+						const rows = workouts.map(w => ({ w, date: dayOf(w.start, w.timezone_offset, false), start: localTime(w.start, w.timezone_offset), ...workoutView(w) }));
+						let response = `# Workouts (Last ${days} Days)\n\n${skippedLine(unreadable)}`;
+						response += table(
+							['Date', 'Start', 'Activity', 'Duration', 'Strain', 'Avg HR (bpm)', 'Max HR (bpm)', 'Zones 4–5', 'Calories (kcal)'],
+							rows.map(r => [
+								r.date, r.start, sportName(r.w.sport_name), formatDuration(r.duration),
+								r.scored ? num(r.strain, 1) : scoreStateLabel(r.w.score_state),
+								num(r.avgHr), num(r.maxHr), formatDuration(r.hard), num(r.calories),
 							]),
 						);
 						response += '\n### Details\n';
 						response += table(
-							['Date', 'Bed', 'No data', 'Cycles', 'Disturbances', 'Consistency', 'Resp. rate (/min)', 'Need', 'Baseline', 'Debt', 'From strain', 'Nap credit'],
-							nights.map(n => [
-								n.date, localTime(n.sleep.start, n.sleep.timezone_offset), formatDuration(n.noData), num(n.cycles), num(n.disturbances),
-								num(n.consistency, 0, '%'), num(n.respiratory, 1), formatDuration(n.need), formatDuration(n.baseline), formatDuration(n.debt),
-								formatDuration(n.strainNeed), formatDuration(n.napCredit == null ? null : Math.abs(n.napCredit)),
+							['Date', 'Start', 'Distance', 'Elevation gain (m)', 'Altitude change (m)', 'HR data recorded', 'Zone 0', 'Zone 1', 'Zone 2', 'Zone 3', 'Zone 4', 'Zone 5'],
+							rows.map(r => [
+								r.date, r.start, distance(r.distance), num(r.gain), num(r.change), num(r.recorded, 0, '%'),
+								...(r.zones ? r.zones.map(z => formatDuration(z)) : Array(6).fill(MISSING) as string[]),
 							]),
 						);
-						response += '\nAsleep = light + deep + REM. Need = what the body needed going into that night: baseline + debt + from strain − nap credit.\n';
-					}
-					if (naps.length > 0) {
-						response += '\n### Naps\n';
-						response += table(
-							['Date', 'Start', 'End', 'Asleep', 'In bed'],
-							naps.map(n => [n.date, localTime(n.sleep.start, n.sleep.timezone_offset), localTime(n.sleep.end, n.sleep.timezone_offset),
-								n.sleep.score_state === 'SCORED' ? formatDuration(n.asleep) : scoreStateLabel(n.sleep.score_state), formatDuration(n.inBed)]),
-						);
-					}
-					if (nights.length > 0) {
-						const N = nights.length;
-						response += `\n## Averages over the ${N} night${N === 1 ? '' : 's'}${naps.length ? ` (naps not averaged: ${naps.length})` : ''}\n`;
-						response += averageLine('Asleep', nights.map(n => n.asleep), formatDuration, N, 'nights');
-						response += averageLine('In bed', nights.map(n => n.inBed), formatDuration, N, 'nights');
-						response += averageLine('Deep', nights.map(n => n.deep), formatDuration, N, 'nights');
-						response += averageLine('REM', nights.map(n => n.rem), formatDuration, N, 'nights');
-						response += averageLine('Light', nights.map(n => n.light), formatDuration, N, 'nights');
-						response += averageLine('Awake', nights.map(n => n.awake), formatDuration, N, 'nights');
-						response += averageLine('Performance', nights.map(n => n.performance), v => `${v.toFixed(0)}%`, N, 'nights');
-						response += averageLine('Efficiency', nights.map(n => n.efficiency), v => `${v.toFixed(0)}%`, N, 'nights');
-						response += averageLine('Consistency', nights.map(n => n.consistency), v => `${v.toFixed(0)}%`, N, 'nights');
-						response += averageLine('Respiratory rate', nights.map(n => n.respiratory), v => `${v.toFixed(1)} breaths/min`, N, 'nights');
-						response += averageLine('Disturbances', nights.map(n => n.disturbances), v => v.toFixed(1), N, 'nights');
-						response += averageLine('Sleep needed', nights.map(n => n.need), formatDuration, N, 'nights');
+
+						const scored = rows.filter(r => r.scored && r.strain != null);
+						const sum = (values: (number | null)[]) => values.some(v => v != null) ? values.reduce<number>((total, v) => total + (v ?? 0), 0) : null;
+						response += `\n## Totals (${rows.length} workouts${scored.length < rows.length ? `, ${scored.length} scored: the others count as zero below` : ''})\n`;
+						response += `- **Time**: ${formatDuration(sum(rows.map(r => r.duration)))}\n`;
+						response += `- **Average strain**: ${num(mean(scored.map(r => r.strain)).value, 1)}\n`;
+						response += `- **Time in heart-rate zones 4–5**: ${formatDuration(sum(rows.map(r => r.hard)))}\n`;
+						response += `- **Calories**: ${num(sum(rows.map(r => r.calories)), 0, ' kcal')}\n`;
+						response += `- **Distance**: ${distance(sum(rows.map(r => r.distance)))}\n`;
+						response += `- **Elevation gain**: ${num(sum(rows.map(r => r.gain)), 0, ' m')}\n`;
+
+						return text(response);
 					}
 
-					return text(response);
-				}
-
-				case 'get_strain_history': {
-					const days = validateDays(typedArgs.days);
-					const { since, query } = period(days);
-					const fetchedCycles = await client.cycles(query);
-					const unreadable = fetchedCycles.filter(cycle => !readable(cycle.start, cycle.end)).length;
-					const rows = fetchedCycles
-						.filter(cycle => readable(cycle.start, cycle.end) && cycle.start >= since)
-						.sort(newestFirst)
-						.map(cycle => ({ cycle, date: dayOf(cycle.start, cycle.timezone_offset), ...cycleView(cycle) }));
-
-					if (rows.length === 0) {
-						return text('No strain data available for the requested period.');
-					}
-
-					let response = `# Strain History (Last ${days} Days)\n\n${skippedLine(unreadable)}`;
-					response += table(
-						['Date', 'Strain', 'Calories (kcal)', 'Avg HR (bpm)', 'Max HR (bpm)', 'Steps'],
-						rows.map(r => [
-							`${r.date}${r.inProgress ? ' (day in progress)' : ''}`,
-							r.strain == null ? scoreStateLabel(r.cycle.score_state) : num(r.strain, 1),
-							num(r.calories), num(r.avgHr), num(r.maxHr), num(r.steps),
-						]),
-					);
-					// The day in progress is a partial day: it's shown but not averaged.
-					const complete = rows.filter(r => !r.inProgress && r.strain != null);
-					response += `\n## Averages (${complete.length} of ${rows.length} days: completed and scored)\n`;
-					response += averageLine('Daily strain', complete.map(r => r.strain), v => v.toFixed(1), complete.length);
-					response += averageLine('Daily calories', complete.map(r => r.calories), v => `${Math.round(v)} kcal`, complete.length);
-					response += averageLine('Avg HR', complete.map(r => r.avgHr), v => `${v.toFixed(0)} bpm`, complete.length);
-					response += averageLine('Max HR', complete.map(r => r.maxHr), v => `${v.toFixed(0)} bpm`, complete.length);
-					response += averageLine('Steps', complete.map(r => r.steps), v => `${Math.round(v)}`, complete.length);
-
-					return text(response);
-				}
-
-				case 'get_workouts': {
-					const days = validateDays(typedArgs.days);
-					const { since, query } = period(days);
-					const fetchedWorkouts = await client.workouts(query);
-					const unreadable = fetchedWorkouts.filter(workout => !readable(workout.start, workout.end)).length;
-					const workouts = fetchedWorkouts.filter(workout => readable(workout.start, workout.end) && workout.start >= since).sort(newestFirst);
-
-					if (workouts.length === 0) {
-						return text(`No workouts recorded in the last ${days} days.`);
-					}
-
-					const rows = workouts.map(w => ({ w, date: dayOf(w.start, w.timezone_offset, false), start: localTime(w.start, w.timezone_offset), ...workoutView(w) }));
-					let response = `# Workouts (Last ${days} Days)\n\n${skippedLine(unreadable)}`;
-					response += table(
-						['Date', 'Start', 'Activity', 'Duration', 'Strain', 'Avg HR (bpm)', 'Max HR (bpm)', 'Zones 4–5', 'Calories (kcal)'],
-						rows.map(r => [
-							r.date, r.start, sportName(r.w.sport_name), formatDuration(r.duration),
-							r.scored ? num(r.strain, 1) : scoreStateLabel(r.w.score_state),
-							num(r.avgHr), num(r.maxHr), formatDuration(r.hard), num(r.calories),
-						]),
-					);
-					response += '\n### Details\n';
-					response += table(
-						['Date', 'Start', 'Distance', 'Elevation gain (m)', 'Altitude change (m)', 'HR data recorded', 'Zone 0', 'Zone 1', 'Zone 2', 'Zone 3', 'Zone 4', 'Zone 5'],
-						rows.map(r => [
-							r.date, r.start, distance(r.distance), num(r.gain), num(r.change), num(r.recorded, 0, '%'),
-							...(r.zones ? r.zones.map(z => formatDuration(z)) : Array(6).fill(MISSING) as string[]),
-						]),
-					);
-
-					const scored = rows.filter(r => r.scored && r.strain != null);
-					const sum = (values: (number | null)[]) => values.some(v => v != null) ? values.reduce<number>((total, v) => total + (v ?? 0), 0) : null;
-					response += `\n## Totals (${rows.length} workouts${scored.length < rows.length ? `, ${scored.length} scored: the others count as zero below` : ''})\n`;
-					response += `- **Time**: ${formatDuration(sum(rows.map(r => r.duration)))}\n`;
-					response += `- **Average strain**: ${num(mean(scored.map(r => r.strain)).value, 1)}\n`;
-					response += `- **Time in heart-rate zones 4–5**: ${formatDuration(sum(rows.map(r => r.hard)))}\n`;
-					response += `- **Calories**: ${num(sum(rows.map(r => r.calories)), 0, ' kcal')}\n`;
-					response += `- **Distance**: ${distance(sum(rows.map(r => r.distance)))}\n`;
-					response += `- **Elevation gain**: ${num(sum(rows.map(r => r.gain)), 0, ' m')}\n`;
-
-					return text(response);
-				}
-
-				case 'get_auth_url': {
-					if (mode === 'stdio') {
+					case 'get_auth_url': {
+						if (mode === 'stdio') {
+							return text(
+								"In stdio mode this server can't receive Whoop's login redirect. Connect Whoop once by running the server in http mode " +
+									'with the same DB_PATH, stop it, then restart this one (see "Running on Your Own Computer" in the README).'
+							);
+						}
+						if (!whoopConfigured) {
+							// Without the app's keys, WHOOP's login would only show an error page.
+							return text(`This server's WHOOP app isn't configured yet. Open ${publicUrl.href} for the steps.`);
+						}
+						const url = client.authorizationUrl({ scopes: WHOOP_SCOPES, state: authStates.issue() });
 						return text(
-							"In stdio mode this server can't receive Whoop's login redirect. Connect Whoop once by running the server in http mode " +
-								'with the same DB_PATH, stop it, then restart this one (see "Running on Your Own Computer" in the README).'
+							`To authorize with Whoop:\n\n1. Visit: ${url}\n2. Log in and authorize\n3. You'll be redirected back automatically\n\n` +
+								`The link works once and expires in 10 minutes.\n\nRedirect URI: ${redirectUri}`
 						);
 					}
-					if (!whoopConfigured) {
-						// Without the app's keys, WHOOP's login would only show an error page.
-						return text(`This server's WHOOP app isn't configured yet. Open ${publicUrl.href} for the steps.`);
-					}
-					const url = client.authorizationUrl({ scopes: WHOOP_SCOPES, state: authStates.issue() });
-					return text(
-						`To authorize with Whoop:\n\n1. Visit: ${url}\n2. Log in and authorize\n3. You'll be redirected back automatically\n\n` +
-							`The link works once and expires in 10 minutes.\n\nRedirect URI: ${redirectUri}`
-					);
-				}
 
-				default:
-					throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
-			}
+					default:
+						throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+				}
+		};
+		try {
+			const result = await run();
+			log(`${name} ok ${Date.now() - started}ms`);
+			return result;
 		} catch (error) {
+			const ms = Date.now() - started;
 			// Not connected, or the authorization ended: the answer tells the agent what to do next.
+			// A disconnected WHOOP is a routine state, not an operator error, so it goes to the
+			// server log rather than stderr; either way the operator can see the calls failing.
 			if (error instanceof WhoopAuthError) {
+				log(`${name} failed: ${whoopMessage(error)} (${ms}ms)`);
 				return text(whoopMessage(error));
 			}
 			const message = error instanceof WhoopError ? whoopMessage(error) : error instanceof Error ? error.message : 'Unknown error';
 			// There's no older copy to fall back on, so the operator's log gets the failure too.
-			if (!(error instanceof McpError)) {
-				process.stderr.write(`${name} failed: ${message}\n`);
+			if (error instanceof McpError) {
+				log(`${name} failed: ${message} (${ms}ms)`);
+			} else {
+				process.stderr.write(`${name} failed: ${message} (${ms}ms)\n`);
 			}
 			return { content: [{ type: 'text', text: `Error: ${message}` }], isError: true };
 		}

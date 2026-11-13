@@ -102,6 +102,32 @@ describe('the official MCP client', () => {
 		await client.close();
 	});
 
+	it('logs each MCP request with its status and duration', async () => {
+		const logged: string[] = [];
+		const loggedServer = await startTestServer({ log: line => logged.push(line) });
+		try {
+			const mcpUrl = new URL('/mcp', loggedServer.baseUrl);
+			const auth = new PasswordSigningClient(PASSWORD);
+
+			// First attempt: 401 → discovery → registration → "open the sign-in page".
+			const firstTransport = new StreamableHTTPClientTransport(mcpUrl, { authProvider: auth });
+			await assert.rejects(new Client({ name: 'test', version: '0' }).connect(firstTransport), UnauthorizedError);
+			assert.ok(auth.authorizationCode, 'signing in should return an authorization code');
+			await firstTransport.finishAuth(auth.authorizationCode);
+
+			const client = new Client({ name: 'test', version: '0' });
+			await client.connect(new StreamableHTTPClientTransport(mcpUrl, { authProvider: auth }));
+			await client.listTools();
+			await client.callTool({ name: 'get_today', arguments: {} });
+			await client.close();
+
+			assert.ok(logged.some(line => /^POST \/mcp 401 \d+ms$/.test(line)), `expected a 401 line, got: ${logged.join(', ')}`);
+			assert.ok(logged.some(line => /^POST \/mcp 200 \d+ms$/.test(line)), `expected a 200 line, got: ${logged.join(', ')}`);
+		} finally {
+			await loggedServer.close();
+		}
+	});
+
 	it('gets no code with the wrong password', async () => {
 		const auth = new PasswordSigningClient('not the password at all');
 		const transport = new StreamableHTTPClientTransport(new URL('/mcp', server.baseUrl), { authProvider: auth });

@@ -42,7 +42,7 @@ interface Connected {
 /** An MCP client connected to the tools, with a fake WHOOP behind them. */
 async function connect(
 	t: TestContext,
-	{ connected = true, mode = 'http', tokens, whoopConfigured = true }: { connected?: boolean; mode?: 'http' | 'stdio'; tokens?: StoredWhoopTokens; whoopConfigured?: boolean } = {},
+	{ connected = true, mode = 'http', tokens, whoopConfigured = true, log = () => {} }: { connected?: boolean; mode?: 'http' | 'stdio'; tokens?: StoredWhoopTokens; whoopConfigured?: boolean; log?: (line: string) => void } = {},
 ): Promise<Connected> {
 	const db = memoryDb(t);
 	if (tokens) db.saveTokens(tokens);
@@ -55,6 +55,7 @@ async function connect(
 		whoopConfigured,
 		publicUrl: new URL('http://localhost:3000'),
 		mode,
+		log,
 	});
 	const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
 	await server.connect(serverSide);
@@ -472,6 +473,29 @@ describe('live data', () => {
 		assert.match(reply.text, /WHOOP is unavailable right now/);
 		assert.doesNotMatch(reply.text, /85%/);
 		assert.ok(logged.some(line => /^get_today failed: WHOOP is unavailable/.test(line)), 'the operator can see it in the log');
+		assert.ok(logged.some(line => /get_today failed: WHOOP is unavailable.*\(\d+ms\)/.test(line)), 'the failure carries its duration');
+	});
+});
+
+describe('the tool call log', () => {
+	it('logs each successful call with its duration', async t => {
+		const logged: string[] = [];
+		const { call } = await connect(t, { log: line => logged.push(line) });
+		const reply = await call('get_today');
+		assert.equal(reply.isError, false);
+		assert.ok(logged.some(line => /^get_today ok \d+ms$/.test(line)), `expected a success line, got: ${logged.join(', ')}`);
+	});
+
+	it('logs a call that finds WHOOP disconnected, with its duration', async t => {
+		const logged: string[] = [];
+		const { call } = await connect(t, { connected: false, log: line => logged.push(line) });
+		const reply = await call('get_today');
+		assert.equal(reply.text, 'Not authenticated with Whoop. Use the get_auth_url tool to connect.');
+		assert.equal(reply.isError, false, 'guidance for the agent, not a failure');
+		assert.ok(
+			logged.some(line => /^get_today failed: Not authenticated with Whoop\. Use the get_auth_url tool to connect\. \(\d+ms\)$/.test(line)),
+			`expected a failure line, got: ${logged.join(', ')}`,
+		);
 	});
 });
 

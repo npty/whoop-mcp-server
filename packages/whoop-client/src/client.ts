@@ -50,6 +50,12 @@ export interface WhoopClientOptions {
 	 * `wait` replaces the timer, for tests. The token endpoint and revokeAccess() are never retried.
 	 */
 	retry?: false | { wait?: (ms: number) => Promise<void> };
+	/**
+	 * Where WHOOP call outcomes go: one line per API request (method, path, status,
+	 * duration), one for each token refresh and retry. Silent by default: the library
+	 * never logs unless its caller asks. Lines never carry tokens or response bodies.
+	 */
+	log?: (line: string) => void;
 }
 
 // A 429 naming a longer wait than this isn't waited out: the caller is told the number instead.
@@ -170,6 +176,14 @@ async function twice(write: () => Promise<void>): Promise<void> {
 	}
 }
 
+/** The reason a token refresh failed, in WHOOP's own words where it gave one, else the error's name. Never a token or a response body. */
+function refreshFailure(error: unknown): string {
+	if (error instanceof WhoopAuthError) return error.reason;
+	if (error instanceof WhoopRequestError && error.oauthError !== undefined) return error.oauthError;
+	if (error instanceof Error) return error.name;
+	return 'unknown error';
+}
+
 /**
  * Refreshes run one at a time for each store object, across every client that shares it.
  * The next one then finds the new tokens in the store instead of refreshing again.
@@ -210,6 +224,8 @@ export class WhoopClient {
 	private readonly timeoutMs: number;
 	/** Waits before the one retry of a data read; null when retries are off. */
 	private readonly wait: ((ms: number) => Promise<void>) | null;
+	/** Where WHOOP call outcomes go; silent unless the caller passed `log`. */
+	private readonly log: (line: string) => void;
 	/** The tokens this client sends. */
 	private tokens: WhoopTokens | null = null;
 	/** The refresh token this client last read from or saved to the store. */
@@ -230,6 +246,7 @@ export class WhoopClient {
 		this.fetch = options.fetch ?? globalThis.fetch;
 		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.wait = options.retry === false ? null : options.retry?.wait ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+		this.log = options.log ?? (() => {});
 	}
 
 	/**
@@ -389,6 +406,7 @@ export class WhoopClient {
 			try {
 				fresh = await this.requestTokens({ grant_type: 'refresh_token', refresh_token: held.refresh_token });
 			} catch (error) {
+				this.log(`WHOOP token refresh failed: ${refreshFailure(error)}`);
 				// Refused: the authorization has ended.
 				if (error instanceof WhoopAuthError) {
 					if (sent) {
@@ -414,6 +432,7 @@ export class WhoopClient {
 			this.tokens = fresh;
 			this.unsaved = true;
 			await this.save(fresh);
+			this.log('WHOOP token refreshed');
 		});
 	}
 
@@ -434,11 +453,13 @@ export class WhoopClient {
 	}
 
 	private async requestTokens(grant: Record<string, string>): Promise<WhoopTokens> {
+		const started = Date.now();
 		const response = await this.send(`${WHOOP_AUTH_BASE}/token`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
 			body: new URLSearchParams({ ...grant, client_id: this.clientId, client_secret: this.clientSecret }),
 		});
+		this.log(`WHOOP POST /oauth/oauth2/token ${response.status} ${Date.now() - started}ms`);
 
 		if (response.status === 400 || response.status === 401) {
 			const error = await oauthError(response);
@@ -458,6 +479,7 @@ export class WhoopClient {
 	 * tokens presented in each attempt.
 	 */
 	private async request(method: 'GET' | 'DELETE', path: string, params: Record<string, string> = {}, sent: Sent = {}): Promise<Response> {
+		const started = Date.now();
 		// Nothing held yet (first use, or not connected before): the store may have tokens now.
 		// Read under the lock, and only if still nothing is held: another request on this client
 		// may have loaded and refreshed meanwhile, and a copy read before that refresh would
@@ -499,6 +521,7 @@ export class WhoopClient {
 		let retried = false;
 		const retryAfter = method === 'GET' && this.wait && RETRIED_STATUSES.has(response.status) ? this.retryWait(response) : undefined;
 		if (retryAfter !== undefined) {
+			this.log(`WHOOP ${method} ${path} ${response.status}, retrying in ${retryAfter}ms`);
 			void response.body?.cancel().catch(() => {});
 			await this.wait!(retryAfter);
 			// The wait may have outlasted the connection: a revoke meanwhile, or a refresh by another request.
@@ -524,6 +547,7 @@ export class WhoopClient {
 		if (!response.ok) {
 			throw await failure(response, `${method} ${path}`, retried);
 		}
+		this.log(`WHOOP ${method} ${path} ${response.status} ${Date.now() - started}ms`);
 		return response;
 	}
 

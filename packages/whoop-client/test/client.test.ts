@@ -144,8 +144,8 @@ function tokens(expiresInMs: number, n = 0): StoredWhoopTokens {
 	return { access_token: `access-${n}`, refresh_token: `refresh-${n}`, expires_at: Date.now() + expiresInMs };
 }
 
-function newClient(whoop: FakeWhoop, store: TokenStore): WhoopClient {
-	return new WhoopClient({ clientId: 'client-id', clientSecret: 'client-secret', redirectUri: 'http://localhost:3000/callback', store, fetch: whoop.fetch });
+function newClient(whoop: FakeWhoop, store: TokenStore, log?: (line: string) => void): WhoopClient {
+	return new WhoopClient({ clientId: 'client-id', clientSecret: 'client-secret', redirectUri: 'http://localhost:3000/callback', store, fetch: whoop.fetch, ...(log ? { log } : {}) });
 }
 
 describe('WhoopClient token refresh', () => {
@@ -1189,5 +1189,45 @@ describe('WhoopClient protocol errors on data reads', () => {
 		const stream = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"records":[')); controller.error(new Error('reset')); } });
 		const client = serving(() => new Response(stream, { status: 200, headers: { 'Content-Type': 'application/json' } }));
 		await assert.rejects(client.cycles(), (error: unknown) => error instanceof WhoopUnavailableError && error.reachedWhoop && /was cut off/.test(error.message));
+	});
+});
+
+describe('WhoopClient logging', () => {
+	it('logs each data request with its method, path, status and duration', async () => {
+		const logged: string[] = [];
+		const client = newClient(new FakeWhoop(), new MemoryStore(tokens(HOUR)), line => logged.push(line));
+		assert.deepEqual(await client.cycles(), []);
+		assert.ok(logged.some(line => /^WHOOP GET \/v2\/cycle 200 \d+ms$/.test(line)), `expected a request line, got: ${logged.join(', ')}`);
+	});
+
+	it('logs a token refresh and the token request behind it', async () => {
+		const logged: string[] = [];
+		const client = newClient(new FakeWhoop(), new MemoryStore(tokens(-1000)), line => logged.push(line));
+		assert.deepEqual(await client.cycles(), []);
+		assert.ok(logged.includes('WHOOP token refreshed'), `expected a refresh line, got: ${logged.join(', ')}`);
+		assert.ok(logged.some(line => /^WHOOP POST \/oauth\/oauth2\/token 200 \d+ms$/.test(line)), `expected a token line, got: ${logged.join(', ')}`);
+	});
+
+	it('logs a failed refresh with the reason WHOOP gave, and no tokens', async () => {
+		const logged: string[] = [];
+		const whoop = new FakeWhoop();
+		whoop.tokenStatus = 400;
+		const client = newClient(whoop, new MemoryStore(tokens(-1000)), line => logged.push(line));
+		await assert.rejects(client.cycles(), authError('authorization_ended'));
+		assert.ok(logged.includes('WHOOP token refresh failed: authorization_ended'), `expected a failure line, got: ${logged.join(', ')}`);
+		assert.ok(logged.every(line => !line.includes('refresh-0') && !line.includes('access-0')), 'no token ever reaches the log');
+	});
+
+	it('logs the one retry a rate-limited read gets', async () => {
+		const logged: string[] = [];
+		let calls = 0;
+		const whoop = new FakeWhoop(() => (++calls === 1 ? json({ error: 'slow down' }, 429) : empty()));
+		const client = new WhoopClient({
+			clientId: 'client-id', clientSecret: 'client-secret', redirectUri: 'http://localhost:3000/callback',
+			store: new MemoryStore(tokens(HOUR)), fetch: whoop.fetch, retry: { wait: async () => {} }, log: line => logged.push(line),
+		});
+		assert.deepEqual(await client.cycles(), []);
+		assert.ok(logged.some(line => /^WHOOP GET \/v2\/cycle 429, retrying in 1000ms$/.test(line)), `expected a retry line, got: ${logged.join(', ')}`);
+		assert.ok(logged.some(line => /^WHOOP GET \/v2\/cycle 200 \d+ms$/.test(line)), `expected the retried request line, got: ${logged.join(', ')}`);
 	});
 });

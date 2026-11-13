@@ -115,6 +115,7 @@ export function createApp({ config, db, client, authStates, updates, log = logTo
 		try {
 			// Saves the tokens and starts using them. No data is fetched until a tool asks.
 			await client.connect(code);
+			log('WHOOP authorization completed.');
 			res.send('Authorization successful! You can close this window.');
 		} catch (error) {
 			// The operator's clue when, say, the WHOOP client secret is wrong.
@@ -134,6 +135,14 @@ export function createApp({ config, db, client, authStates, updates, log = logTo
 		res.json({ status: 'ok' });
 	});
 
+	// Every MCP request, with its outcome, so the operator can see who called and whether it worked.
+	// No request or response body is logged: only the method, the path, the status and the duration.
+	app.use('/mcp', (req: Request, res: Response, next: NextFunction) => {
+		const started = Date.now();
+		res.on('finish', () => log(`${req.method} /mcp ${res.statusCode} ${Date.now() - started}ms`));
+		next();
+	});
+
 	// Stateless Streamable HTTP: every request gets its own server and transport, so there
 	// are no sessions to leak, expire or lose on redeploy, and nothing is shared between clients.
 	app.post('/mcp', requireAuth, acceptEventStream, async (req: Request, res: Response) => {
@@ -145,6 +154,7 @@ export function createApp({ config, db, client, authStates, updates, log = logTo
 			whoopConfigured: config.whoopConfigured,
 			publicUrl: config.publicUrl,
 			mode: 'http',
+			log,
 		});
 		const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 		res.on('close', () => {

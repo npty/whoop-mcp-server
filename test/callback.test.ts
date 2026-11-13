@@ -50,6 +50,26 @@ describe('WHOOP authorization callback', () => {
 		}
 	});
 
+	it('logs a completed authorization', async () => {
+		const logged: string[] = [];
+		const loggedServer = await startTestServer({ log: line => logged.push(line) });
+		try {
+			const { tokens } = await signIn(loggedServer.baseUrl);
+			const call = await mcpRequest(loggedServer.baseUrl, tokens.access_token, {
+				method: 'tools/call',
+				params: { name: 'get_auth_url', arguments: {} },
+			});
+			const body = await readRpc<{ result: { content: { text: string }[] } }>(call);
+			const link = body.result.content[0].text.match(/Visit: (\S+)/)?.[1] ?? '';
+			const state = new URL(link).searchParams.get('state') ?? '';
+			const res = await fetch(`${loggedServer.baseUrl}/callback?code=owner-code&state=${state}`);
+			assert.equal(res.status, 200);
+			assert.ok(logged.includes('WHOOP authorization completed.'), `expected a completion line, got: ${logged.join(', ')}`);
+		} finally {
+			await loggedServer.close();
+		}
+	});
+
 	it('accepts the link from get_auth_url exactly once', async () => {
 		const { tokens } = await signIn(server.baseUrl);
 		const call = await mcpRequest(server.baseUrl, tokens.access_token, {
