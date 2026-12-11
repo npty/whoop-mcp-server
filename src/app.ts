@@ -9,6 +9,9 @@ import type { WhoopDatabase } from './database.js';
 import { McpAuthProvider, signInGeneration } from './auth/provider.js';
 import { createMcpServer, type ToolDeps } from './tools.js';
 import { sendFirstRunPage } from './first-run-page.js';
+import { renderHome, sendHome } from './home-page.js';
+import { HOME_COOKIE, clearSessionCookie, issueSession, passwordMatches, readCookie, sessionValid, setSessionCookie } from './home-session.js';
+import { loadSleep, renderSleep } from './sleep-page.js';
 import { whoopMessage } from './whoop-messages.js';
 
 export interface AppDeps extends Omit<ToolDeps, 'redirectUri' | 'mode' | 'whoopConfigured' | 'publicUrl'> {
@@ -125,9 +128,60 @@ export function createApp({ config, db, client, authStates, updates, log = logTo
 		}
 	});
 
-	// Public: what's left to set up. It says nothing about the owner's data or Whoop connection.
-	app.get('/', (_req: Request, res: Response) => {
-		sendFirstRunPage(res, config);
+	// SECURITY: the home page shows the owner's sleep, so it has its own sign-in, limited like
+	// /authorize: failed attempts per address and in total, successful ones free.
+	const secureCookie = config.publicUrl.protocol === 'https:';
+	const failedHomeSignIn = { ...failedSignIn, skip: () => false };
+	app.use(
+		'/sign-in',
+		rateLimit({ ...failedHomeSignIn, windowMs: 15 * 60 * 1000, limit: 10, message: 'Too many failed sign-in attempts. Try again in 15 minutes.' }),
+		rateLimit({ ...failedHomeSignIn, windowMs: 60 * 60 * 1000, limit: 50, keyGenerator: () => 'all', message: 'Too many failed sign-in attempts. Try again in an hour.' }),
+	);
+	const hasSession = (req: Request): boolean => sessionValid(readCookie(req.headers.cookie, HOME_COOKIE), config.authPassword, generation);
+
+	const homePage = async (res: Response, signedIn: boolean, signInError?: string): Promise<void> => {
+		// SECURITY: before sign-in the page is built from the config alone: nothing from the request.
+		if (!signedIn) {
+			sendHome(res, renderHome({ config, signInError }), signInError ? 401 : 200);
+			return;
+		}
+		try {
+			sendHome(res, renderHome({ config, sleep: renderSleep(await loadSleep(client)) }));
+		} catch (error) {
+			const message = error instanceof WhoopError ? whoopMessage(error) : 'WHOOP did not answer. Reload in a moment.';
+			if (!(error instanceof WhoopError)) log(`Home page: loading sleep failed: ${error instanceof Error ? error.message : String(error)}`);
+			sendHome(res, renderHome({ config, sleepProblem: message }));
+		}
+	};
+
+	// Public: connect instructions, and the owner's sleep after sign-in. Until the WHOOP app is
+	// configured it's the set-up walkthrough instead, built from the config alone.
+	app.get('/', (req: Request, res: Response, next: NextFunction) => {
+		if (!config.whoopConfigured) {
+			sendFirstRunPage(res, config);
+			return;
+		}
+		homePage(res, hasSession(req)).catch(next);
+	});
+
+	app.post('/sign-in', express.urlencoded({ extended: false, limit: '2kb' }), (req: Request, res: Response, next: NextFunction) => {
+		if (!config.whoopConfigured) {
+			res.redirect(303, '/');
+			return;
+		}
+		if (!passwordMatches((req.body as { password?: unknown } | undefined)?.password, config.authPassword)) {
+			log('Home page sign-in failed: wrong password.');
+			homePage(res, false, 'Wrong password. Try again.').catch(next);
+			return;
+		}
+		log('Home page sign-in.');
+		res.setHeader('Set-Cookie', setSessionCookie(issueSession(config.authPassword, generation), secureCookie));
+		res.redirect(303, '/');
+	});
+
+	app.post('/sign-out', (_req: Request, res: Response) => {
+		res.setHeader('Set-Cookie', clearSessionCookie(secureCookie));
+		res.redirect(303, '/');
 	});
 
 	// Public, so it says nothing about the owner's data or Whoop connection.
