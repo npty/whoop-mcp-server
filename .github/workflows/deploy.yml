@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# One run at a time per branch, in push order. Image Updater picks the newest build, so an older
+# commit that finished last would go live. Keep this at the top: on a job it is not enough.
+concurrency:
+  group: k12-publish-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   validate:
     if: github.repository == 'npty/whoop-mcp-server'
@@ -34,9 +40,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    concurrency:
-      group: whoop-mcp-server-publish
-      cancel-in-progress: false
     env:
       IMAGE: ghcr.io/npty/whoop-mcp-server
     steps:
